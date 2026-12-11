@@ -57,11 +57,11 @@ pub fn launchable(rows: usize, hidden: usize, inter: usize) bool {
 pub fn scratchBytes(rows: usize) usize {
     return routedTiles(rows) * @sizeOf(Tile) + rows * moe.top * @sizeOf(u32);
 }
-/// The block plan's work buffers before M5, on Metal 4 decode/verify, and the check's snapshot.
+/// The block plan's work buffers (on any chip with switch on, or Metal 4 decode/verify) and the check's snapshot.
 pub fn blockScratch(hidden: usize, inter: usize, rows: usize, tensor_units: bool, metal4: bool) !usize {
     const on = try blocksEnabled();
-    const base = plan.switchScratch(hidden, inter, rows, on, on and try checks.enabled(), tensor_units);
-    const m4_extra = if (metal4 and tensor_units and !plan.runs(on, tensor_units)) plan.scratch(hidden, inter, @min(rows, 16), true) else 0;
+    const base = plan.switchScratch(hidden, inter, rows, on, on and try checks.enabled());
+    const m4_extra = if (metal4 and tensor_units and !on) plan.scratch(hidden, inter, @min(rows, 16), true) else 0;
     return base + m4_extra;
 }
 
@@ -100,7 +100,7 @@ pub fn Experts(comptime M: type) type {
         pipes: [names.len]M.Pipeline,
         rows: u32,
         tight_tiles: bool = schedule.default_on,
-        /// The block plan's pipelines and work buffers (quantized rows, their scales, block dots); null on M5 or off.
+        /// The block plan's pipelines and work buffers (quantized rows, their scales, block dots); null when off.
         blocks: ?[block_names.len]M.Pipeline = null,
         work: ?[3]M.Buffer = null,
         block_rows: usize = 0,
@@ -119,14 +119,13 @@ pub fn Experts(comptime M: type) type {
             const device = g.backend.device;
             const on = try blocksEnabled();
             const tight_tiles = try schedule.enabled();
-            // One policy with tfp6Bytes: the block plan with the switch on before M5, its check with both on, any chip.
-            const active = plan.runs(on, device.tensorUnits());
+            // One policy with tfp6Bytes: the block plan with switch on (any chip) or Metal 4, plus check with both on.
             const has_m4 = comptime @hasDecl(M, "Queue") and @hasDecl(M.Queue, "isMetal4");
             const m4_blocks = if (has_m4) g.backend.queue.isMetal4() and device.tensorUnits() else false;
-            const use_blocks = active or m4_blocks;
+            const use_blocks = on or m4_blocks;
             const checking = on and try checks.enabled();
-            const m4_extra = if (m4_blocks and !active) plan.scratch(g.c.hidden, g.c.intermediate, @min(rows, 16), true) else 0;
-            const scratch = scratchBytes(rows) + plan.switchScratch(g.c.hidden, g.c.intermediate, rows, on, checking, device.tensorUnits()) + m4_extra;
+            const m4_extra = if (m4_blocks and !on) plan.scratch(g.c.hidden, g.c.intermediate, @min(rows, 16), true) else 0;
+            const scratch = scratchBytes(rows) + plan.switchScratch(g.c.hidden, g.c.intermediate, rows, on, checking) + m4_extra;
             if (scratch > budget) return error.Qwen4PathDoesNotFit;
             var remaining = budget - scratch;
             const options = M.CompileOptions.mlx();
@@ -140,13 +139,13 @@ pub fn Experts(comptime M: type) type {
                 try build(device, lib, 0, pipes[0..4], false);
                 errdefer for (pipes[0..4]) |pipe| pipe.deinit();
                 if (use_blocks) blocks = try blockPipes(device, lib);
-            } else if (m4_blocks) {
+            } else if (use_blocks) {
                 const blib = try M.Library.fromSource(device, block_source, .{ .language = M.types.languageVersion(3, 1) });
                 defer blib.deinit();
                 blocks = try blockPipes(device, blib);
             }
             errdefer for (pipes[0..4]) |pipe| pipe.deinit();
-            const route = try M.Library.fromSource(device, if (on or m4_blocks) group_source else @import("limits_sources.zig").moe_source, options);
+            const route = try M.Library.fromSource(device, if (use_blocks) group_source else @import("limits_sources.zig").moe_source, options);
             defer route.deinit();
             try build(device, route, 4, pipes[4..], false);
             errdefer for (pipes[4..]) |pipe| pipe.deinit();
@@ -173,7 +172,7 @@ pub fn Experts(comptime M: type) type {
                 remaining -= layer.residentBytes();
             }
             var work: ?[3]M.Buffer = null;
-            const few = @min(rows, if (active) block_rows else @as(usize, 16));
+            const few = @min(rows, if (on) block_rows else @as(usize, 16));
             if (blocks != null) {
                 const sizes = blockBytes(few, g.c.hidden, g.c.intermediate);
                 const xq = try g.backend.allocate(sizes[0]);
