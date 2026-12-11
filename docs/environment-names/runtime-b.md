@@ -218,6 +218,7 @@ See the [inventory](../environment-names.md) for scopes and auditing.
 | `TF_WO_MLX8_SG` | release, tool, test | other |
 | `TF_WO_MLX8_SG64` | release, tool, test | other |
 | `TF_WO_MLX8_TILED` | release, tool, test | other |
+| `TF_WO_SPLIT` | release, tool, test | other |
 | `TF_X3_COPY_CAP` | release, tool, test | other |
 | `TF_XPU_ASR_LAZY_LOAD` | tool, test | other |
 | `TF_XPU_FAST_PREFILL` | tool, test | other |
