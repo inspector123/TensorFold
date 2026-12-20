@@ -91,7 +91,7 @@ pub fn Gpu(comptime M: type) type {
             const body = @embedFile("../../../kernels/metal/core/weight_only.h");
             const hc_body = @embedFile("../../../kernels/metal/core/hc_activation.h");
             const wo_policy = try Projection.readPolicy();
-            const split_on = try core.weight_only_split.enabled();
+            const split_on = try core.weight_only.split.enabled();
             const projection_main = (@embedFile("../../../kernels/metal/core/weight_only.metal") ++ @embedFile("../../../kernels/metal/core/weight_only_fast_math.metal") ++ @embedFile("../../../kernels/metal/core/weight_only_fast.metal") ++ @embedFile("../../../kernels/metal/core/weight_only_argmax.metal"));
             const projection_wo = @embedFile("../../../kernels/metal/core/weight_only_gemv.metal") ++ @embedFile("../../../kernels/metal/core/weight_only_sg.metal") ++ @embedFile("../../../kernels/metal/core/weight_only_gemv4.metal") ++ @embedFile("../../../kernels/metal/core/weight_only_sg4.metal");
             const projection_split = @embedFile("../../../kernels/metal/core/weight_only_split.metal");

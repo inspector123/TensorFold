@@ -21,7 +21,7 @@ export fn qwen4CudaProjectionClose(k: *cu.Kernels, stream: *const cuda.Stream) b
 }
 export fn qwen4MetalProjectionLoad(out: *mt.Kernels, device: *const metal.Device) bool {
     const policy = mt.readPolicy() catch return false;
-    const split_on = @import("core").weight_only_split.enabled() catch return false;
+    const split_on = @import("core").weight_only.split.enabled() catch return false;
     const base_text = (@embedFile("kernels/metal/core/weight_only.metal") ++ @embedFile("kernels/metal/core/weight_only_fast_math.metal") ++ @embedFile("kernels/metal/core/weight_only_fast.metal") ++ @embedFile("kernels/metal/core/weight_only_argmax.metal"));
     const wo_text = @embedFile("kernels/metal/core/weight_only_gemv.metal") ++ @embedFile("kernels/metal/core/weight_only_sg.metal") ++ @embedFile("kernels/metal/core/weight_only_gemv4.metal") ++ @embedFile("kernels/metal/core/weight_only_sg4.metal");
     const split_text = @embedFile("kernels/metal/core/weight_only_split.metal");
