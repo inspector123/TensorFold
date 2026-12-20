@@ -8,4 +8,5 @@ test {
     _ = mg.media;
     _ = @import("config_test.zig");
     _ = @import("metal_parity_test.zig");
+    _ = @import("q4k_metal_test.zig");
 }
