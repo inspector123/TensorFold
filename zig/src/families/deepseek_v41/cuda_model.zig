@@ -168,12 +168,12 @@ pub const Model = struct {
         const a = m.arena.allocator();
         const cwd = std.Io.Dir.cwd();
         m.tcfg = try tp.Config.fromEnv();
-        // TF_DSV41_PREFILL: replay and cone join the TP agreement (a mixed pair hangs); full leaves the digest default
         const prefill_mode = try @import("serve_knobs.zig").prefillMode(&@import("serve_knobs.zig").env);
         m.tcfg.family_settings = switch (prefill_mode) {
             .full => "",
             inline else => |md| "TF_DSV41_PREFILL=" ++ @tagName(md),
         };
+        if (try @import("env_validate.zig").nonBosGuard()) m.tcfg.family_settings = try std.fmt.allocPrint(a, "{s};TF_DS_NON_BOS_GUARD=1", .{m.tcfg.family_settings});
         try cuda_stage.validateTp(o, m.tcfg.rank, m.tcfg.world);
         m.driver = try cuda.Driver.open();
         errdefer if (!keep_owner) m.driver.close();
@@ -238,7 +238,7 @@ pub const Model = struct {
         var cache: ?prepared.Cache = if (prepared_boot) |*b| b.takeCache() else null;
         defer if (cache) |*c| c.deinit();
         m.cfg = if (prepared_boot) |b| b.cfg else try Config.readBound(gpa, io, pack_dir, o.bound, false);
-        // the release's FP8 blocks parse (Metal runs them); refused here, before any pack or launch on CUDA
+        try @import("non_bos_guard.zig").geometry(try @import("env_validate.zig").nonBosGuard(), m.cfg.layers, m.cfg.experts);
         try @import("cuda_format.zig").admit(&m.kernels, &m.ctx, io, &m.cfg, m.tcfg.rank, world);
         try @import("block_admission.zig").serving(&m.cfg, world);
         if (o.own_prefill) try @import("block_admission.zig").nativePrefill(&m.cfg, world);
@@ -250,7 +250,7 @@ pub const Model = struct {
         if (prepared_boot) |*b| try b.check(try prepared.keyFor(&m.cfg, m.tcfg.rank, world, blocks, o.drafts));
         m.pl = try cuda_stage.buildPlan(gpa, &m.cfg, &m.pack, m.tcfg.rank, world, blocks, o, float_linear);
         try load.admitPlan(io, &m.cfg, &m.pack, &m.pl);
-        m.weights = .{ .gpa = gpa, .digest = false }; // no weights check reads the digests here (load.zig)
+        m.weights = .{ .gpa = gpa, .digest = false, .non_bos_guard = try @import("env_validate.zig").nonBosGuard() }; // no weights check reads the digests here (load.zig)
         // TF_DSV41_PREPARED (prepared.zig): each layer's host images read back instead of rebuilt from the pack
         if (prepared_boot == null and !cuda_stage.isStaged(o)) cache = try prepared.Cache.fromEnv(gpa, io, &m.pack, try prepared.keyFor(&m.cfg, m.tcfg.rank, world, blocks, o.drafts));
         var t_build: i96 = 0;
@@ -324,7 +324,7 @@ pub const Model = struct {
         const topp = try @import("sys").environment.read(?f64, "TF_DSV41_EXPERT_TOPP", null);
         // TF_DSV41_R1=1, or the eight separate R1 knobs (the knob reader's r1)
         const r1 = try @import("serve_knobs.zig").r1(&@import("serve_knobs.zig").env);
-        m.f = fwd.Forward.init(gpa, &m.cfg, &m.widths, .{ .world = world, .rank = m.tcfg.rank, .expert_topp = topp, .r1 = r1, .taps = o.drafts, .front_stage = o.front_stage }, &m.runner, comm);
+        m.f = fwd.Forward.init(gpa, &m.cfg, &m.widths, .{ .world = world, .rank = m.tcfg.rank, .expert_topp = topp, .r1 = r1, .taps = o.drafts, .front_stage = o.front_stage, .non_bos_guard = m.weights.non_bos_guard }, &m.runner, comm);
         try @import("engine_hooks.zig").open(&m.f); // the forward's later-layer hooks and prefill state
         cuda_stage.configureForward(&m.f, backbone, o);
         // the rope tables cover the limit + a prefill segment (the assets' rope.bin)
@@ -355,7 +355,7 @@ pub const Model = struct {
             tr.step("kv pool", cuda.usage(false));
         }
         try cuda_stage.validateRuntime(o, m.slots, m.f.opts.limit, m.f.kv != null);
-        // the buffer plan: every window up to the prefill rows (a verify window is at most a block + 1), DSpark's too
+        // Size every decode and prompt plan with the same engine options.
         var buckets: [64]u32 = undefined;
         const nb = @max(o.prefill_rows, m.cfg.dspark_block + 1);
         for (buckets[0..nb], 0..) |*b, i| b.* = @intCast(i + 1);
