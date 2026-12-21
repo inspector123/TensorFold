@@ -69,6 +69,12 @@ pub fn moduleWithImages(
     for (images) |img| with = with and img != null;
     const opts = b.addOptions();
     opts.addOption(bool, "with_kernels", with);
+    const bridge = b.createModule(.{
+        .root_source_file = b.path("zig/src/families/muse_glimmer/core_bridge.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "core", .module = core }},
+    });
     const m = b.createModule(.{
         .root_source_file = b.path("zig/src/families/muse_glimmer/cuda.zig"),
         .target = target,
@@ -77,6 +83,7 @@ pub fn moduleWithImages(
         .imports = &.{
             .{ .name = "cuda", .module = cuda },
             .{ .name = "core", .module = core },
+            .{ .name = "core_bridge", .module = bridge },
             .{ .name = "lanes", .module = lanes },
         },
     });

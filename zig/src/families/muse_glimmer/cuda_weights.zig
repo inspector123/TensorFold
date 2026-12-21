@@ -6,6 +6,7 @@ const cfg_mod = @import("cuda_config.zig");
 const layout = @import("cuda_layout.zig");
 const q4k = @import("cuda_q4_kernels.zig");
 const q4_mod = @import("cuda_q4.zig");
+const fitq_mod = @import("cuda_fitq.zig");
 
 const Config = cfg_mod.Config;
 const Dtype = cfg_mod.Dtype;
@@ -46,12 +47,14 @@ pub const Weights = struct {
     lm_head: u64 = 0,
     layers: []LayerWeights = &.{},
     q4: ?q4_mod.Q4Weights = null,
+    fitq: ?fitq_mod.FitqWeights = null,
     buffers: std.ArrayList(DeviceBuffer) = .empty,
     device_bytes: u64 = 0,
     ignored_vision_tensors: usize = 0,
 
     pub fn deinit(w: *Weights) void {
         if (w.q4) |*qw| qw.deinit();
+        if (w.fitq) |*fw| fw.deinit();
         for (w.buffers.items) |*b| b.free();
         w.buffers.deinit(w.gpa);
         if (w.layers.len > 0) w.gpa.free(w.layers);
@@ -124,8 +127,9 @@ pub fn validateCheckpoint(
 /// Validate config + safetensors headers and return exact text weight bytes without GPU allocation.
 pub fn textWeightBytes(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !u64 {
     const cfg = try Config.read(gpa, io, dir);
-    var ck = try core.Checkpoint.openModel(gpa, io, dir);
+    var ck = try fitq_mod.openCheckpoint(gpa, io, dir);
     defer ck.close();
+    if (ck.fitq != null) return fitq_mod.textWeightBytes(gpa, io, dir);
     const summary = try validateCheckpoint(gpa, &cfg, &ck, false);
     return summary.text_bytes;
 }
@@ -153,8 +157,29 @@ pub fn loadEx(
 ) !Weights {
     if (vision) return error.VisionNotEnabled;
     const cfg = try Config.read(gpa, io, dir);
-    var ck = try core.Checkpoint.openModel(gpa, io, dir);
+    var ck = try fitq_mod.openCheckpoint(gpa, io, dir);
     defer ck.close();
+    if (ck.fitq != null) {
+        const s = s_opt orelse return error.BuiltWithoutKernels;
+        var w: Weights = .{ .gpa = gpa, .config = cfg };
+        errdefer w.deinit();
+        w.layers = try gpa.alloc(LayerWeights, cfg.layers);
+        @memset(w.layers, .{});
+        w.fitq = try fitq_mod.load(gpa, d, s, &w.config, &ck, @min(@import("cuda_backend.zig").prompt_rows, cfg.max_position));
+        const fw = &w.fitq.?;
+        w.embed_tokens = fw.embed;
+        w.lm_head = fw.lm_head;
+        w.final_norm = fw.final_norm;
+        for (w.layers, fw.norms) |*ly, nm| {
+            ly.input_layernorm = nm.input;
+            ly.post_attention_layernorm = nm.post_attn;
+            ly.pre_feedforward_layernorm = nm.pre_ff;
+            ly.post_feedforward_layernorm = nm.post_ff;
+        }
+        w.device_bytes = fw.device_bytes;
+        ck.release();
+        return w;
+    }
     const summary = try validateCheckpoint(gpa, &cfg, &ck, false);
     for (vision_prefixes) |pfx| try ck.skip(pfx);
     var w: Weights = .{

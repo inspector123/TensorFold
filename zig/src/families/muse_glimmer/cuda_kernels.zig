@@ -20,6 +20,7 @@ pub const images = struct {
     pub const attn: []const u8 = if (available) &Blob("mg_fatbin_muse_glimmer_attn").bytes else &.{};
     pub const q4: []const u8 = if (available) &Blob("mg_fatbin_muse_glimmer_q4").bytes else &.{};
     pub const dflash2: []const u8 = if (available) &Blob("mg_fatbin_muse_glimmer_dflash2").bytes else &.{};
+    pub const vision: []const u8 = if (available) &Blob("mg_fatbin_muse_glimmer_vision").bytes else &.{};
 };
 
 pub const ops_threads: u32 = 256;
@@ -36,6 +37,7 @@ pub const KernelSpec = struct {
 
 pub const contracts = [_]KernelSpec{
     .{ .image = "muse_glimmer_ops", .symbol = "tf_mg_embed_lookup", .threads = ops_threads },
+    .{ .image = "muse_glimmer_ops", .symbol = "tf_mg_bf16_block_embed_raw", .threads = ops_threads },
     .{ .image = "muse_glimmer_ops", .symbol = "tf_mg_rmsnorm", .threads = ops_threads },
     .{ .image = "muse_glimmer_ops", .symbol = "tf_mg_post_norm_residual", .threads = ops_threads },
     .{ .image = "muse_glimmer_ops", .symbol = "tf_mg_rope_neox_kv_write", .threads = ops_threads },
@@ -50,6 +52,7 @@ pub const Ops = struct {
     ops_mod: cuda.Module,
     attn_mod: cuda.Module,
     embed_lookup: cuda.Function,
+    bf16_block_embed: ?cuda.Function = null,
     rmsnorm: cuda.Function,
     post_norm_residual: cuda.Function,
     rope_neox_kv_write: cuda.Function,
@@ -74,6 +77,7 @@ pub const Ops = struct {
             .ops_mod = ops_mod,
             .attn_mod = attn_mod,
             .embed_lookup = try ops_mod.function("tf_mg_embed_lookup"),
+            .bf16_block_embed = ops_mod.function("tf_mg_bf16_block_embed_raw") catch null,
             .rmsnorm = try ops_mod.function("tf_mg_rmsnorm"),
             .post_norm_residual = try ops_mod.function("tf_mg_post_norm_residual"),
             .rope_neox_kv_write = try ops_mod.function("tf_mg_rope_neox_kv_write"),
@@ -112,6 +116,32 @@ pub const Ops = struct {
         a.add(eps);
         a.add(dtype.isFp16());
         try cuda.launch.launch(o.embed_lookup, .{ .grid = .{ .x = rows }, .block = .{ .x = ops_threads } }, s, &a);
+    }
+
+
+    pub fn launchBlockEmbedRawBf16(
+        o: *const Ops,
+        s: cuda.Stream,
+        table: u64,
+        anchor_dev: u64,
+        out: u64,
+        hidden: u32,
+        vocab: u32,
+        block: u32,
+        mask_tok: u32,
+    ) !void {
+        if (block == 0) return;
+        const gx: u32 = (hidden + ops_threads - 1) / ops_threads;
+        var a: cuda.Args = .{};
+        a.add(table);
+        a.add(anchor_dev);
+        a.add(out);
+        a.add(@as(i32, @intCast(hidden)));
+        a.add(@as(i32, @intCast(vocab)));
+        a.add(@as(i32, @intCast(block)));
+        a.add(mask_tok);
+        const f = o.bf16_block_embed orelse return error.BuiltWithoutKernels;
+        try cuda.launch.launch(f, .{ .grid = .{ .x = gx, .y = block }, .block = .{ .x = ops_threads } }, s, &a);
     }
 
     pub fn launchRmsNorm(

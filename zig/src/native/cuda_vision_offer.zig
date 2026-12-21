@@ -43,8 +43,11 @@ pub fn offer(v: anytype, open: ?api.VisionOpen) ?api.Vision {
         return out;
     }
     if (comptime @hasDecl(T, "prepareVideo")) if (x.video_ids) |*vm| {
-        out.video = .{ .prepare = Video(T).prepare, .video_token = vm[1], .group_open = x.marks.open, .group_close = x.marks.close, .markers = vm, .video_tokens = x.limits.video_tokens, .max_videos = x.limits.max_videos, .max_frames = x.limits.max_frames };
-        // Qwen's groups: "<t seconds>" before the group's vision_start
+        const g_open: u32 = if (comptime @hasField(T, "video_group_open")) x.video_group_open else x.marks.open;
+        const g_close: u32 = if (comptime @hasField(T, "video_group_close")) x.video_group_close else x.marks.close;
+        out.video = .{ .prepare = Video(T).prepare, .video_token = vm[1], .group_open = g_open, .group_close = g_close, .markers = vm, .video_tokens = x.limits.video_tokens, .max_videos = x.limits.max_videos, .max_frames = x.limits.max_frames };
+        if (comptime @hasField(T, "video_group_separator")) out.video.?.group_separator = x.video_group_separator;
+        // Qwen's / Muse Glimmer's groups: timestamp before the group's vision_start
         if (comptime @hasDecl(T, "video_time_first")) out.video.?.time_first = vm[1];
         if (comptime @hasDecl(T, "video_groups_replace_markers")) out.video.?.groups_replace_markers = true;
     };
@@ -56,7 +59,9 @@ fn Video(comptime T: type) type {
     return struct {
         src: api.VideoSource,
 
-        fn decode(c: *anyopaque, indices: []const u32, sink: *T.video.Sink) anyerror!void {
+        const sink_is_value = @hasField(T.video.Sink, "ctx");
+
+        fn decodePtr(c: *anyopaque, indices: []const u32, sink: *T.video.Sink) anyerror!void {
             const self: *@This() = @ptrCast(@alignCast(c));
             const into = struct {
                 fn take(s: *anyopaque, k: usize, rgb: []const u8, w: u32, h: u32, stride: usize) anyerror!void {
@@ -67,14 +72,39 @@ fn Video(comptime T: type) type {
             try self.src.decode(self.src.ctx, indices, .{ .ctx = sink, .take = into });
         }
 
+        fn decodeVal(c: *anyopaque, indices: []const u32, sink: T.video.Sink) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(c));
+            var sb = sink;
+            const into = struct {
+                fn take(s: *anyopaque, k: usize, rgb: []const u8, w: u32, h: u32, stride: usize) anyerror!void {
+                    const g: *T.video.Sink = @ptrCast(@alignCast(s));
+                    try g.take(g.ctx, k, rgb, w, h, stride);
+                }
+            }.take;
+            try self.src.decode(self.src.ctx, indices, .{ .ctx = &sb, .take = into });
+        }
+
         fn prepare(ctx: *anyopaque, a: Allocator, src: api.VideoSource, max_tokens: u32, max_frames: u32) anyerror!api.PreparedVideo {
             const t: *T = @ptrCast(@alignCast(ctx));
             var ad: @This() = .{ .src = src };
-            const s: T.video.Source = .{ .frames = src.frames, .rate_num = src.rate_num, .rate_den = src.rate_den, .width = src.width, .height = src.height, .ctx = &ad, .decode = decode };
+            const s: T.video.Source = .{
+                .frames = src.frames,
+                .rate_num = src.rate_num,
+                .rate_den = src.rate_den,
+                .width = src.width,
+                .height = src.height,
+                .ctx = &ad,
+                .decode = if (comptime sink_is_value) decodeVal else decodePtr,
+            };
             const p = try t.prepareVideo(a, s, max_tokens, max_frames);
+            defer a.free(p.groups);
             const groups = try a.alloc(api.PreparedImage, p.groups.len);
             for (groups, p.groups) |*g, q| g.* = .{ .pixels = q.pixels, .gh = q.gh, .gw = q.gw, .tokens = q.tokens, .hash = q.hash };
-            return .{ .groups = groups, .times = p.times };
+            return .{
+                .groups = groups,
+                .times = p.times,
+                .labels = if (comptime @hasField(@TypeOf(p), "labels")) p.labels else &.{},
+            };
         }
     };
 }

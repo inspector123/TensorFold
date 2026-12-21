@@ -20,6 +20,8 @@ pub const DConfig = struct {
     conv_g: u32 = 16,
     sel_rank: u32 = 256,
     sel_top_k: u32 = 16,
+    output_multiplier: f32 = 1.0,
+    final_logit_softcapping: f32 = 0.0,
     taps: [8]u32 = @splat(0),
     ntaps: u32 = 0,
     quant: cfg_mod.Quant = .none,
@@ -86,6 +88,8 @@ pub const DConfig = struct {
             .conv_g = pickU32(df, top, "conv_group_size") orelse 16,
             .sel_rank = pickU32(df, top, "selector_rank") orelse 256,
             .sel_top_k = pickU32(df, top, "selector_top_k") orelse 16,
+            .output_multiplier = (if (df) |m| optF32(m, "output_multiplier") else null) orelse 1.0,
+            .final_logit_softcapping = (if (df) |m| optF32(m, "final_logit_softcapping") else null) orelse 0.0,
             .quant = quant,
         };
         if (top.get("rope_parameters")) |rp| if (rp == .object) {

@@ -17,6 +17,7 @@ pub const Faults = struct {
 
 const FnId = enum(usize) {
     embed_lookup = 1,
+    bf16_block_embed = 99,
     rmsnorm = 2,
     post_norm_residual = 3,
     rope_neox_kv_write = 4,
@@ -228,6 +229,8 @@ pub const FakeGpu = struct {
         const name = std.mem.span(cname);
         const id: FnId = if (std.mem.eql(u8, name, "tf_mg_embed_lookup"))
             .embed_lookup
+        else if (std.mem.eql(u8, name, "tf_mg_bf16_block_embed_raw"))
+            .bf16_block_embed
         else if (std.mem.eql(u8, name, "tf_mg_rmsnorm"))
             .rmsnorm
         else if (std.mem.eql(u8, name, "tf_mg_post_norm_residual"))
@@ -281,6 +284,7 @@ pub const FakeGpu = struct {
         const id: FnId = @fromBackingInt(@intCast(@intFromPtr(func)));
         switch (id) {
             .embed_lookup => execEmbed(g, gx, p),
+            .bf16_block_embed => {},
             .rmsnorm => execRmsNorm(gx, p),
             .post_norm_residual => execPostNorm(g, gx, p),
             .post_norm_residual_fused => execPostNormFused(g, gx, p),

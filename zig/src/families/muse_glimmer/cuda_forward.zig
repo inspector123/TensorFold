@@ -15,6 +15,7 @@ const q4_fwd = @import("cuda_q4_forward.zig");
 const tree_mod = @import("cuda_tree.zig");
 const prefill_mod = @import("cuda_prefill.zig");
 const prefill_plan = @import("cuda_prefill_plan.zig");
+const vis_mod = @import("cuda_vision.zig");
 
 const Config = cfg_mod.Config;
 const DeviceBuffer = cuda.DeviceBuffer;
@@ -35,6 +36,31 @@ pub const Pick = struct {
     token: u32,
     nonfinite: bool,
 };
+
+
+const DenseProj = enum { o, mlp_down };
+
+fn projectDense(
+    e: *Engine,
+    li: usize,
+    comptime which: DenseProj,
+    rows: u32,
+    x: u64,
+    w_bf16: u64,
+    out: u64,
+    n: u32,
+    k: u32,
+    out_f32: bool,
+) !void {
+    if (e.w.fitq) |*fw| {
+        const w = switch (which) {
+            .o => fw.layers[li].o,
+            .mlp_down => fw.layers[li].mlp_down,
+        };
+        return fw.runProjection(e.s, w, x, out, @intCast(rows));
+    }
+    return e.lin.project(e.s, rows, x, w_bf16, out, n, k, out_f32);
+}
 
 pub const Scratch = struct {
     ids: u64,
@@ -70,6 +96,9 @@ pub const Engine = struct {
     s: cuda.Stream,
     ops: *const kernels.Ops,
     q4_ops: ?*const q4k.Q4Ops = null,
+    vis_ops: ?*const vis_mod.VisionOps = null,
+    active_vis_rows: u64 = 0,
+    active_vis_spans: []const vis_mod.VisSpan = &.{},
     tree_ops: ?tree_mod.TreeOps = null,
     active_tree: bool = false,
     w: *const weights.Weights,
@@ -269,7 +298,7 @@ pub const Engine = struct {
             taps,
             false,
         ))) return error.BadWindow;
-        if (e.use_graphs and chains.len == 1 and total_rows <= 16) {
+        if (e.use_graphs and chains.len == 1 and total_rows <= 16 and e.active_vis_spans.len == 0) {
             const Ctx = struct { eng: *Engine, slot: usize, rows: usize, ef: usize, ec: usize, taps: bool, kv_only: bool };
             const ctx: Ctx = .{ .eng = e, .slot = chains[0].slot, .rows = total_rows, .ef = emit_from, .ec = emit_count, .taps = write_taps, .kv_only = kv_only_final_layer };
             const key: graph_mod.Key = .{
@@ -404,14 +433,39 @@ pub const Engine = struct {
         const h_row_bytes: u64 = @as(u64, h) * elem;
 
         try e.ops.launchEmbed(e.s, rows_u32, e.w.embed_tokens, e.sc.ids, e.sc.residual, h, vocab, rms_eps, dt);
+        if (e.active_vis_spans.len > 0 and e.active_vis_rows != 0) {
+            const vops = e.vis_ops orelse return error.VisionNotLoaded;
+            var row_cursor: u32 = 0;
+            for (chains) |c| {
+                const c_start: u64 = c.p0;
+                const c_end: u64 = c.p0 + @as(u64, c.tokens.len);
+                for (e.active_vis_spans) |sp| {
+                    const sp_start: u64 = sp.pos;
+                    const sp_end: u64 = @as(u64, sp.pos) + sp.count;
+                    const ov_start = @max(c_start, sp_start);
+                    const ov_end = @min(c_end, sp_end);
+                    if (ov_end > ov_start) {
+                        const count: u32 = @intCast(ov_end - ov_start);
+                        const src_row: u32 = sp.src_row + @as(u32, @intCast(ov_start - sp_start));
+                        const dst_row: u32 = row_cursor + @as(u32, @intCast(ov_start - c_start));
+                        try vops.launchEmbedOverride(e.s, e.active_vis_rows, e.sc.residual, count, h, src_row, dst_row, dt);
+                    }
+                }
+                row_cursor += @intCast(c.tokens.len);
+            }
+        }
         try e.ops.launchCenteredRmsNorm(e.s, rows_u32, e.sc.residual, true, e.w.layers[0].input_layernorm, e.sc.normed, h, rms_eps, dt);
 
         layer_loop: for (e.w.layers, 0..) |ly, li| {
             const is_last = (li + 1 == e.w.layers.len);
-            try e.lin.project(e.s, rows_u32, e.sc.normed, ly.q_proj, e.sc.q, q_dim, h, false);
-            try e.lin.project(e.s, rows_u32, e.sc.normed, ly.k_proj, e.sc.k, kv_dim, h, false);
-            try e.lin.project(e.s, rows_u32, e.sc.normed, ly.v_proj, e.sc.v, kv_dim, h, false);
-            try e.lin.project(e.s, rows_u32, e.sc.normed, ly.gate_proj, e.sc.gate, q_dim, h, false);
+            if (e.w.fitq) |*fw| {
+                try fw.runQkvg(e.s, li, e.sc.normed, e.sc.q, e.sc.k, e.sc.v, e.sc.gate, @intCast(rows_u32));
+            } else {
+                try e.lin.project(e.s, rows_u32, e.sc.normed, ly.q_proj, e.sc.q, q_dim, h, false);
+                try e.lin.project(e.s, rows_u32, e.sc.normed, ly.k_proj, e.sc.k, kv_dim, h, false);
+                try e.lin.project(e.s, rows_u32, e.sc.normed, ly.v_proj, e.sc.v, kv_dim, h, false);
+                try e.lin.project(e.s, rows_u32, e.sc.normed, ly.gate_proj, e.sc.gate, q_dim, h, false);
+            }
 
             const kv_slots = e.kv.slotsForLayer(li);
             const ring_win = e.kv.ringWindowForLayer(li);
@@ -434,12 +488,16 @@ pub const Engine = struct {
                 row_off += c_rows;
             }
 
-            try e.lin.project(e.s, rows_u32, e.sc.attn_out, ly.o_proj, e.sc.sublayer, h, q_dim, false);
+            try projectDense(e, li, .o, rows_u32, e.sc.attn_out, ly.o_proj, e.sc.sublayer, h, q_dim, false);
             try e.ops.launchPostNormResidual(e.s, rows_u32, e.sc.residual, e.sc.sublayer, ly.post_attention_layernorm, ly.pre_feedforward_layernorm, e.sc.normed, h, post_eps, rms_eps, true, dt);
-            try e.lin.project(e.s, rows_u32, e.sc.normed, ly.mlp_gate_proj, e.sc.mlp_gate, inter, h, false);
-            try e.lin.project(e.s, rows_u32, e.sc.normed, ly.mlp_up_proj, e.sc.mlp_up, inter, h, false);
+            if (e.w.fitq) |*fw| {
+                try fw.runMlpGu(e.s, li, e.sc.normed, e.sc.mlp_gate, e.sc.mlp_up, @intCast(rows_u32));
+            } else {
+                try e.lin.project(e.s, rows_u32, e.sc.normed, ly.mlp_gate_proj, e.sc.mlp_gate, inter, h, false);
+                try e.lin.project(e.s, rows_u32, e.sc.normed, ly.mlp_up_proj, e.sc.mlp_up, inter, h, false);
+            }
             try e.ops.launchSwiglu(e.s, e.sc.mlp_gate, e.sc.mlp_up, e.sc.mlp_act, @as(u64, total_rows) * inter, dt);
-            try e.lin.project(e.s, rows_u32, e.sc.mlp_act, ly.mlp_down_proj, e.sc.sublayer, h, inter, false);
+            try projectDense(e, li, .mlp_down, rows_u32, e.sc.mlp_act, ly.mlp_down_proj, e.sc.sublayer, h, inter, false);
 
             const next_w = if (is_last) e.w.final_norm else e.w.layers[li + 1].input_layernorm;
             if (e.q4_ops) |q4_ops| {

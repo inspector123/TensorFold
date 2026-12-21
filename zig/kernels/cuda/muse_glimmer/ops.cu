@@ -70,6 +70,23 @@ tf_mg_embed_lookup(const uint16_t* __restrict__ table, const uint32_t* __restric
     }
 }
 
+
+// Raw BF16 block embedding for DFlash-2 (row 0 = *anchor_dev, rows 1..block-1 = mask_tok).
+extern "C" __global__ void __launch_bounds__(256)
+tf_mg_bf16_block_embed_raw(const uint16_t* __restrict__ table, const uint32_t* __restrict__ anchor_dev,
+                           uint16_t* __restrict__ out, int hidden, int vocab, int block, uint32_t mask_tok) {
+    const int d = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int r = static_cast<int>(blockIdx.y);
+    if (d >= hidden || r >= block) return;
+    const uint32_t tok = (r == 0) ? anchor_dev[0] : mask_tok;
+    const int64_t dst = static_cast<int64_t>(r) * static_cast<int64_t>(hidden) + d;
+    if (tok >= static_cast<uint32_t>(vocab)) {
+        out[dst] = 0u;
+        return;
+    }
+    out[dst] = table[static_cast<int64_t>(tok) * static_cast<int64_t>(hidden) + d];
+}
+
 // RMSNorm (centered 1+w for layer norms, plain w for final norm) into verbatim BF16/FP16 output.
 extern "C" __global__ void __launch_bounds__(256)
 tf_mg_rmsnorm(const void* __restrict__ x, int x_is_f32, const uint16_t* __restrict__ w,

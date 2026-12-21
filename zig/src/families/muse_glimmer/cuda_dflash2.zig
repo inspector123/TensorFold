@@ -149,9 +149,9 @@ pub const Drafter = struct {
             .slots = slots,
             .ring_size = default_ring_size,
             .max_ctx_rows = max_ctx_rows,
-            // Meta INT4 assistant packed_quant_config.json: output_multiplier=1.0, no final logit softcapping.
-            .out_mult = if (c.quant == .fractional_q4) 1.0 else @floatCast(target_cfg.output_multiplier),
-            .softcap = if (c.quant == .fractional_q4) 0.0 else @floatCast(target_cfg.final_logit_softcapping),
+            // DFlash-2 candidate selector reads output_multiplier / final_logit_softcapping from dflash_config (defaults 1.0 / 0.0).
+            .out_mult = c.output_multiplier,
+            .softcap = c.final_logit_softcapping,
             .fc = undefined,
             .hidden_norm = 0,
             .norm = 0,
@@ -364,7 +364,7 @@ pub const Drafter = struct {
         if (target_w.q4) |*qw| {
             try dr.q4_ops.launchBlockEmbedRaw(s, qw.embed.packed_ptr, qw.embed.scale_ptr, qw.embed.offset_ptr, dr.anchor_dev, dr.x, H, c.vocab, B, c.mask_token_id);
         } else {
-            return error.UnsupportedDtype;
+            try dr.base_ops.launchBlockEmbedRawBf16(s, target_w.embed_tokens, dr.anchor_dev, dr.x, H, c.vocab, B, c.mask_token_id);
         }
 
         for (dr.layers, 0..) |*ly, li| {

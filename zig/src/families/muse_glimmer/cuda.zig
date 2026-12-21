@@ -16,6 +16,7 @@ pub const forward = @import("cuda_forward.zig");
 pub const backend = @import("cuda_backend.zig");
 pub const native = @import("cuda_native.zig");
 pub const ref = @import("cuda_ref.zig");
+pub const vision = @import("cuda_vision.zig");
 
 test {
     _ = @import("cuda_prefill_plan.zig");
