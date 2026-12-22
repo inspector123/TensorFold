@@ -14,7 +14,7 @@ const Stream = lanes.Stream;
 
 pub const max_window: usize = 128;
 pub const max_draft_held: usize = 16;
-pub const prompt_rows: usize = 1024;
+pub const prompt_rows: usize = 2048;
 pub const round_rows: usize = 128;
 pub const max_streams_cap: usize = 64;
 const handle_ring: usize = 2048;

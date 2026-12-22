@@ -511,7 +511,8 @@ pub const Store = struct {
         const kept = if (previous.len > 0 or !s.rules.fork) previous else forks.longestShared(Entry, s.entries.items, prompt, s.salt);
         const part: u32 = if (kept.len == 0 or short) 0 else @intCast(std.mem.indexOfDiff(u32, kept, prompt) orelse @min(kept.len, prompt.len));
         // the fork rule keeps one before the part, however near: a state at `at` is keyed with the token at `at`
-        const stable: u32 = if (part == 0 or part >= history_len or part < history_len / 2) 0 else if (s.rules.fork) part -| s.rules.lookahead else part;
+        const fork_lim: u32 = if (history_len > 0) history_len else @intCast(prompt.len);
+        const stable: u32 = if (part == 0 or part >= fork_lim or part < fork_lim / 2) 0 else if (s.rules.fork) part -| s.rules.lookahead else part;
         if (stable > 0) try want.append(a, stable);
         if (!short) try want.appendSlice(a, shared);
         // tail: a prompt that names no history keeps its last chunk too (a chat keeps its history's mark alone)

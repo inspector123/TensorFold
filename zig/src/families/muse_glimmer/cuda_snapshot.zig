@@ -138,10 +138,12 @@ pub const VramDemoter = struct {
         self.gpa.destroy(self);
     }
 
-    pub fn tryReserve(self: *VramDemoter, bytes: u64) bool {
+    pub fn tryReserve(self: *VramDemoter, bytes: u64, is_endpoint: bool) bool {
         self.mu.lock();
         defer self.mu.unlock();
-        if (self.vram_used +| bytes <= self.budget) {
+        // Reserve top 1 GiB exclusively for endpoint snapshots so intermediate cold-prefill checkpoints never force decode saves onto PCIe.
+        const cap: u64 = if (!is_endpoint and self.budget > (1536 << 20)) self.budget - (1024 << 20) else self.budget;
+        if (self.vram_used +| bytes <= cap) {
             self.vram_used += bytes;
             return true;
         }
@@ -197,6 +199,10 @@ pub const VramDemoter = struct {
     }
 
     fn pickOldestLocked(self: *VramDemoter) ?usize {
+        // Demote oldest intermediate (non-endpoint) ladder snapshots before touching active turn endpoints.
+        for (self.lru.items, 0..) |item, i| {
+            if (item != self.restore_pin and item.dev_kv != null and !item.has_logits) return i;
+        }
         for (self.lru.items, 0..) |item, i| {
             if (item != self.restore_pin and item.dev_kv != null) return i;
         }
@@ -505,7 +511,7 @@ pub fn saveEx(
 
     // Fast path: keep snapshot in GPU HBM2e via D2D async copies (sub-ms, zero PCIe traffic).
     if (demoter_opt) |dm| {
-        if (dm.tryReserve(total_need_pre)) {
+        if (dm.tryReserve(total_need_pre, logits_bytes_pre > 0)) {
             var keep_reserve = false;
             defer if (!keep_reserve) dm.cancelReserve(total_need_pre);
             if (cuda.DeviceBuffer.alloc(kv.d, total_kv_pre)) |dev_kv_ok| {

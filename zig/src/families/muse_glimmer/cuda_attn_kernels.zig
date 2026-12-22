@@ -149,7 +149,8 @@ pub fn launchGqaFlashMmaEx(
 ) !void {
     if (rows == 0) return;
     const group: u32 = q_heads / kv_heads;
-    const sub_groups: u32 = (group + 3) >> 2;
+    const use_fast = (@hasField(@TypeOf(o.*), "gqa_flash_mma_fast") and o.gqa_flash_mma_fast != null);
+    const sub_groups: u32 = if (use_fast) (group + 7) >> 3 else (group + 3) >> 2;
     const gx: u32 = kv_heads * sub_groups;
     const gy: u32 = (rows + 15) >> 4;
     var a1: cuda.Args = .{};
@@ -171,7 +172,11 @@ pub fn launchGqaFlashMmaEx(
     a1.add(@as(i32, @intCast(ring_window)));
     a1.add(@as(i32, @intCast(splits)));
     a1.add(sm_scale);
-    try cuda.launch.launch(o.gqa_flash_mma, .{ .grid = .{ .x = gx, .y = gy, .z = splits }, .block = .{ .x = 128 } }, s, &a1);
+    if (use_fast) {
+        try cuda.launch.launch(o.gqa_flash_mma_fast.?, .{ .grid = .{ .x = gx, .y = gy, .z = splits }, .block = .{ .x = 256 } }, s, &a1);
+    } else {
+        try cuda.launch.launch(o.gqa_flash_mma, .{ .grid = .{ .x = gx, .y = gy, .z = splits }, .block = .{ .x = 128 } }, s, &a1);
+    }
     if (splits == 1) return;
 
     const gx_red: u32 = (q_heads + kern.attn_warps_per_block - 1) / kern.attn_warps_per_block;

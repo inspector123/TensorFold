@@ -31,6 +31,7 @@ pub const Q4Ops = struct {
     gqa_reduce_gated: cuda.Function,
     gqa_prefill_flash: cuda.Function,
     gqa_flash_mma: cuda.Function,
+    gqa_flash_mma_fast: ?cuda.Function = null,
 
     pub fn load(d: *const cuda.Driver, base: *const kern.Ops) !Q4Ops {
         if (!kern.available) return error.BuiltWithoutKernels;
@@ -60,6 +61,7 @@ pub const Q4Ops = struct {
             .gqa_reduce_gated = try base.attn_mod.function("tf_mg_gqa_reduce_gated"),
             .gqa_prefill_flash = try base.attn_mod.function("tf_mg_gqa_prefill_flash"),
             .gqa_flash_mma = try base.attn_mod.function("tf_mg_gqa_flash_mma"),
+            .gqa_flash_mma_fast = base.attn_mod.function("tf_mg_gqa_flash_mma_fast") catch null,
         };
     }
 
