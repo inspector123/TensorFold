@@ -61,6 +61,7 @@ pub const MuseGlimmer = struct {
     slot_snap_id: []u64,
     slot_snap_at: []u32,
     next_snap_id: u64 = 1,
+    vram_demoter: ?*snap.VramDemoter = null,
     snap_stage: ?cuda.HostBuffer = null,
     topk: ?topk_mod.TopkSampler = null,
     host_logits: []f32,
@@ -103,6 +104,18 @@ pub const MuseGlimmer = struct {
             cuda.HostBuffer.alloc(d, snap_stage_bytes) catch null
         else
             null;
+        const vram_snap_budget: u64 = if (engine.q4_ops != null) computeVramSnapBudget(d) else 0;
+        const vram_demoter: ?*snap.VramDemoter = if (vram_snap_budget > 0)
+            snap.VramDemoter.start(gpa, d, vram_snap_budget) catch null
+        else
+            null;
+        if (vram_demoter) |dm| {
+            std.log.info("muse_glimmer: VRAM prompt-snapshot cache enabled ({d} MiB HBM2e, async LRU demote hi={d}/lo={d} MiB -> host RAM)", .{
+                dm.budget / (1024 * 1024),
+                dm.high_water / (1024 * 1024),
+                dm.low_water / (1024 * 1024),
+            });
+        }
         return .{
             .gpa = gpa,
             .d = d,
@@ -111,6 +124,7 @@ pub const MuseGlimmer = struct {
             .slot_logits = slot_logits,
             .slot_snap_id = slot_snap_id,
             .slot_snap_at = slot_snap_at,
+            .vram_demoter = vram_demoter,
             .snap_stage = snap_stage,
             .topk = topk,
             .host_logits = host_logits,
@@ -124,6 +138,7 @@ pub const MuseGlimmer = struct {
             l.rows.deinit(x.gpa);
         }
         x.lanes_map.deinit(x.gpa);
+        if (x.vram_demoter) |dm| dm.deinit();
         if (x.snap_stage) |*b| b.free();
         if (x.topk) |*t| t.deinit();
         for (x.slot_logits) |*b| b.free();
@@ -210,12 +225,29 @@ pub const MuseGlimmer = struct {
         return if (x.snap_stage) |b| b.slice(u8) else null;
     }
 
-    fn takeSlot(x: *MuseGlimmer) !usize {
-        for (x.free_slots, 0..) |*avail, i| {
-            if (avail.*) {
-                avail.* = false;
-                return i;
+    fn takeSlot(x: *MuseGlimmer, prefer_id: u64, prefer_at: u32) !usize {
+        if (prefer_id != 0) {
+            for (x.free_slots, 0..) |*avail, i| {
+                if (avail.* and x.slot_snap_id[i] == prefer_id and x.slot_snap_at[i] == prefer_at) {
+                    avail.* = false;
+                    return i;
+                }
             }
+        }
+        // Otherwise pick the free slot holding the smallest resident snapshot so large active conversations stay warm.
+        var best: ?usize = null;
+        var best_at: u32 = std.math.maxInt(u32);
+        for (x.free_slots, 0..) |avail, i| {
+            if (!avail) continue;
+            const sat: u32 = if (x.slot_snap_id[i] != 0) x.slot_snap_at[i] else 0;
+            if (best == null or sat < best_at) {
+                best = i;
+                best_at = sat;
+            }
+        }
+        if (best) |i| {
+            x.free_slots[i] = false;
+            return i;
         }
         return error.NoFreeSlot;
     }
@@ -278,7 +310,14 @@ pub const MuseGlimmer = struct {
         if (with_win > @as(u64, x.engine.kv.plan.context)) return error.PastContext;
         const gop = try x.lanes_map.getOrPut(x.gpa, s);
         if (!gop.found_existing) {
-            const slot = x.takeSlot() catch |err| {
+            var pref_id: u64 = 0;
+            var pref_at: u32 = 0;
+            if (s.reuse.saved) |saved| {
+                const sk: *const snap.Snap = @ptrCast(@alignCast(saved));
+                pref_id = sk.id;
+                pref_at = sk.at;
+            }
+            const slot = x.takeSlot(pref_id, pref_at) catch |err| {
                 x.lanes_map.removeByPtr(gop.key_ptr);
                 return err;
             };
@@ -295,8 +334,10 @@ pub const MuseGlimmer = struct {
             const k: *const snap.Snap = @ptrCast(@alignCast(saved));
             const exact_end = (k.at == p.len);
             const can_resume = k.at == s.reuse.at and k.at > 0 and k.at <= p.len and
-                (x.engine.drafter == null or k.has_drafter) and (!exact_end or k.last_logits != null);
+                (x.engine.drafter == null or k.has_drafter) and (!exact_end or k.hasLogits());
             if (can_resume) {
+                if (x.vram_demoter) |dm| dm.beginRestore(k);
+                defer if (x.vram_demoter) |dm| dm.endRestore();
                 const resident = (k.id != 0 and x.slot_snap_id[l.slot] == k.id and x.slot_snap_at[l.slot] == k.at);
                 const ok = if (resident) blk: {
                     if (exact_end) {
@@ -394,7 +435,7 @@ pub const MuseGlimmer = struct {
         const s: *const Stream = @ptrCast(@alignCast(owner orelse return error.NoOwner));
         const l = x.lanes_map.getPtr(s) orelse return error.UnknownStream;
         if ((l.fill orelse l.len) != at) return error.NotAtMark;
-        const k = try snap.save(
+        const k = try snap.saveEx(
             x.gpa,
             x.engine.kv,
             x.engine.drafter,
@@ -405,6 +446,7 @@ pub const MuseGlimmer = struct {
             l.last_pick,
             l.has_last_logits and l.fill == null,
             x.snapStageSlice(),
+            x.vram_demoter,
         );
         k.id = x.next_snap_id;
         x.next_snap_id += 1;
@@ -416,22 +458,25 @@ pub const MuseGlimmer = struct {
     pub fn restoreState(x: *MuseGlimmer, owner: ?*anyopaque, k: *const snap.Snap) !void {
         const s: *const Stream = @ptrCast(@alignCast(owner orelse return error.NoOwner));
         const l = x.lanes_map.getPtr(s) orelse return error.UnknownStream;
+        if (x.vram_demoter) |dm| dm.beginRestore(k);
+        defer if (x.vram_demoter) |dm| dm.endRestore();
         const resident = (k.id != 0 and x.slot_snap_id[l.slot] == k.id and x.slot_snap_at[l.slot] == k.at);
         if (resident) {
-            if (k.last_logits != null) try snap.restoreLogitsOnly(x.d, x.engine.s, k, l.last_logits, x.snapStageSlice());
+            if (k.hasLogits()) try snap.restoreLogitsOnly(x.d, x.engine.s, k, l.last_logits, x.snapStageSlice());
         } else {
             x.invalidateSlot(l.slot);
-            try snap.restore(x.engine.kv, x.engine.drafter, x.engine.s, l.slot, k, if (k.last_logits != null) l.last_logits else 0, x.snapStageSlice());
+            try snap.restore(x.engine.kv, x.engine.drafter, x.engine.s, l.slot, k, if (k.hasLogits()) l.last_logits else 0, x.snapStageSlice());
             x.slot_snap_id[l.slot] = k.id;
             x.slot_snap_at[l.slot] = k.at;
         }
         l.len = k.at;
         l.fill = k.at;
         l.last_pick = k.last_pick;
-        l.has_last_logits = k.last_logits != null;
+        l.has_last_logits = k.hasLogits();
     }
 
     pub fn dropState(x: *MuseGlimmer, k: *snap.Snap) void {
+        if (x.vram_demoter) |dm| dm.beforeDrop(k);
         k.deinit(x.gpa);
     }
 
@@ -681,4 +726,17 @@ fn maxDraftCap(block_size: u32) u32 {
     const v = std.fmt.parseInt(u32, std.mem.trim(u8, raw, " \t\r\n"), 10) catch return def;
     if (v == 0) return def;
     return @min(v, def);
+}
+
+fn computeVramSnapBudget(d: *const cuda.Driver) u64 {
+    if (@import("sys").environment.rawText("TF_MUSE_GLIMMER_VRAM_SNAP_GIB")) |raw| {
+        const gib = std.fmt.parseInt(u64, std.mem.trim(u8, raw, " \t\r\n"), 10) catch 0;
+        return gib * 1024 * 1024 * 1024;
+    }
+    var free_b: usize = 0;
+    var total_b: usize = 0;
+    if (d.api.cuMemGetInfo_v2(&free_b, &total_b) != 0) return 0;
+    const reserve: u64 = 2048 * 1024 * 1024; // keep 2.0 GiB VRAM headroom for vision/activations
+    const free64: u64 = @intCast(free_b);
+    return if (free64 > reserve) free64 - reserve else 0;
 }
