@@ -57,6 +57,7 @@ pub const Snap = struct {
     at: u32,
     has_drafter: bool,
     has_logits: bool = false,
+    is_endpoint: bool = false,
     total_bytes: u64 = 0,
     kv_bytes: []u8 = &.{},
     dev_kv: ?cuda.DeviceBuffer = null,
@@ -106,6 +107,7 @@ pub const VramDemoter = struct {
     lru: std.ArrayListUnmanaged(*Snap) = .empty,
     busy: ?*Snap = null,
     restore_pin: ?*Snap = null,
+    need_drain: bool = false,
     stop: bool = false,
     thread: ?std.Thread = null,
 
@@ -114,8 +116,8 @@ pub const VramDemoter = struct {
         if (d.api.cuCtxGetCurrent(&ctx) != cuda.abi.success or ctx == null) return error.NoCudaContext;
         const self = try gpa.create(VramDemoter);
         errdefer gpa.destroy(self);
-        const hi: u64 = if (budget > (2048 << 20)) budget - (1280 << 20) else (budget * 2) / 3;
-        const lo: u64 = if (budget > (2560 << 20)) budget - (1792 << 20) else budget / 2;
+        const hi: u64 = if (budget > (4096 << 20)) budget - (3072 << 20) else (budget * 2) / 3;
+        const lo: u64 = if (budget > (5120 << 20)) budget - (4608 << 20) else budget / 2;
         self.* = .{
             .gpa = gpa,
             .d = d,
@@ -141,12 +143,14 @@ pub const VramDemoter = struct {
     pub fn tryReserve(self: *VramDemoter, bytes: u64, is_endpoint: bool) bool {
         self.mu.lock();
         defer self.mu.unlock();
-        // Reserve top 1 GiB exclusively for endpoint snapshots so intermediate cold-prefill checkpoints never force decode saves onto PCIe.
-        const cap: u64 = if (!is_endpoint and self.budget > (1536 << 20)) self.budget - (1024 << 20) else self.budget;
+        // Reserve top 2 GiB exclusively for completed turn endpoints (prompt-end & reply-end) so mid-prefill ladder checkpoints never crowd them out.
+        const cap: u64 = if (!is_endpoint and self.budget > (3072 << 20)) self.budget - (2048 << 20) else self.budget;
         if (self.vram_used +| bytes <= cap) {
             self.vram_used += bytes;
+            if (self.vram_used > self.high_water) self.cv.broadcast();
             return true;
         }
+        self.need_drain = true;
         self.cv.broadcast();
         return false;
     }
@@ -199,9 +203,9 @@ pub const VramDemoter = struct {
     }
 
     fn pickOldestLocked(self: *VramDemoter) ?usize {
-        // Demote oldest intermediate (non-endpoint) ladder snapshots before touching active turn endpoints.
+        // Demote oldest intermediate (non-endpoint) ladder snapshots before touching completed turn endpoints.
         for (self.lru.items, 0..) |item, i| {
-            if (item != self.restore_pin and item.dev_kv != null and !item.has_logits) return i;
+            if (item != self.restore_pin and item.dev_kv != null and !item.is_endpoint) return i;
         }
         for (self.lru.items, 0..) |item, i| {
             if (item != self.restore_pin and item.dev_kv != null) return i;
@@ -236,15 +240,20 @@ pub const VramDemoter = struct {
 
         while (true) {
             self.mu.lock();
-            while (!self.stop and (self.vram_used <= self.high_water or self.pickOldestLocked() == null)) {
+            while (!self.stop and ((!self.need_drain and self.vram_used <= self.high_water) or self.pickOldestLocked() == null)) {
                 self.cv.wait(&self.mu);
             }
             if (self.stop) {
                 self.mu.unlock();
                 return;
             }
+            self.need_drain = false;
 
-            while (!self.stop and self.vram_used > self.low_water) {
+            while (!self.stop and (self.vram_used > self.low_water or self.need_drain)) {
+                if (self.vram_used <= self.low_water) {
+                    self.need_drain = false;
+                    break;
+                }
                 const idx = self.pickOldestLocked() orelse break;
                 const k = self.lru.orderedRemove(idx);
                 self.busy = k;
@@ -474,7 +483,7 @@ pub fn save(
     save_logits: bool,
     stage_opt: ?[]u8,
 ) !*Snap {
-    return saveEx(gpa, kv, dr_opt, s, slot, at, last_logits_dev, last_pick, save_logits, stage_opt, null);
+    return saveEx(gpa, kv, dr_opt, s, slot, at, last_logits_dev, last_pick, save_logits, save_logits, stage_opt, null);
 }
 
 /// Save live target KV into GPU HBM2e via `demoter_opt` when within budget, else spill to host RAM.
@@ -488,6 +497,7 @@ pub fn saveEx(
     last_logits_dev: u64,
     last_pick: fwd.Pick,
     save_logits: bool,
+    is_endpoint: bool,
     stage_opt: ?[]u8,
     demoter_opt: ?*VramDemoter,
 ) !*Snap {
@@ -511,7 +521,7 @@ pub fn saveEx(
 
     // Fast path: keep snapshot in GPU HBM2e via D2D async copies (sub-ms, zero PCIe traffic).
     if (demoter_opt) |dm| {
-        if (dm.tryReserve(total_need_pre, logits_bytes_pre > 0)) {
+        if (dm.tryReserve(total_need_pre, is_endpoint)) {
             var keep_reserve = false;
             defer if (!keep_reserve) dm.cancelReserve(total_need_pre);
             if (cuda.DeviceBuffer.alloc(kv.d, total_kv_pre)) |dev_kv_ok| {
@@ -558,6 +568,7 @@ pub fn saveEx(
                         .at = at,
                         .has_drafter = dr_opt != null,
                         .has_logits = dev_logits != null,
+                        .is_endpoint = is_endpoint,
                         .total_bytes = total_need_pre,
                         .dev_kv = dev_kv,
                         .dev_logits = dev_logits,

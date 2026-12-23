@@ -445,6 +445,7 @@ pub const MuseGlimmer = struct {
             l.last_logits,
             l.last_pick,
             l.has_last_logits and l.fill == null,
+            l.fill == null,
             x.snapStageSlice(),
             x.vram_demoter,
         );
