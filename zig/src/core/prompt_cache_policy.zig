@@ -32,8 +32,10 @@ pub fn victimMain(s: *const pc.Store, skip: ?*pc.Entry, prompt: []const u32, bor
 fn mainIn(s: *const pc.Store, skip: ?*pc.Entry, prompt: []const u32, born: u32, own_only: bool, eligibility: ?Eligibility) ?usize {
     var best: ?usize = null;
     var rung: ?usize = null; // a superseded ladder checkpoint: after every other redundant copy, before any newest state
+    var rung_on = false;
     var oldest: ?usize = null;
     var oldest_rewind = false;
+    var oldest_other: ?usize = null; // oldest entry from an unrelated conversation (!on), never shared/rewind
     for (s.entries.items, 0..) |e, i| { // one prefix compare an entry: the superseded scan and the oldest scan share it
         if (e.borrowers > 0 or e.spill_pins > 0 or e == skip) continue;
         if (s.reservation_guard) |g| if (g.protects(s, e)) continue;
@@ -45,13 +47,30 @@ fn mainIn(s: *const pc.Store, skip: ?*pc.Entry, prompt: []const u32, born: u32, 
             oldest = i;
             oldest_rewind = rewind;
         }
+        if (!on and !e.shared and !rewind and (oldest_other == null or e.used < s.entries.items[oldest_other.?].used)) {
+            oldest_other = i;
+        }
         if (e.borrowers > 0 or e.shared or e.branched or e.anchor or e == skip or rewind) continue;
         const now = (born > e.born or (born == e.born and !e.rewind)) and prompt.len > e.tokens.len and on;
         if (!now and !extended(s, e)) continue;
-        const pick = if (e.intermediate) &rung else &best;
-        if (pick.* == null or e.used < s.entries.items[pick.*.?].used) pick.* = i;
+        if (e.intermediate) {
+            if (rung == null or (rung_on and !on) or (rung_on == on and e.used < s.entries.items[rung.?].used)) {
+                rung = i;
+                rung_on = on;
+            }
+        } else {
+            if (best == null or e.used < s.entries.items[best.?].used) best = i;
+        }
     }
-    return best orelse rung orelse oldest;
+    if (best) |b| return b;
+    if (rung) |r| {
+        // Evict stale entries from dead unrelated conversations before destroying the active conversation's ladder rungs.
+        if (rung_on) if (oldest_other) |oo| {
+            if (s.entries.items[oo].used < s.entries.items[r].used) return oo;
+        };
+        return r;
+    }
+    return oldest;
 }
 
 /// A reservation may free redundant copies, but not a newest state just to plan more copies.

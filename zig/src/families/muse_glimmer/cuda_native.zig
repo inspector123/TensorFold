@@ -32,6 +32,9 @@ pub const snap_lookahead: u32 = 0;
 pub const warm_quiet: u64 = 150 * std.time.ns_per_ms;
 pub const keep_reply = true;
 pub const any_endpoint_qualified = true;
+pub const snap_fork = true;
+pub const snap_message_starts: u8 = 4;
+pub const snap_intermediate = .{ .tokens = 8192, .most = 4 };
 
 pub const Room = struct { ctx: *anyopaque, read: *const fn (*anyopaque) ?u64 };
 
